@@ -1,0 +1,42 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: bankapp-alerts
+  namespace: monitoring
+spec:
+  groups:
+    - name: bankapp
+      rules:
+        - alert: BankAppDown
+          expr: kube_deployment_status_replicas_available{namespace="bankapp",deployment="bankapp"} < 1
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "No BankApp pods are available"
+        - alert: BankAppHigh5xxRate
+          expr: |
+            sum(rate(http_server_requests_seconds_count{namespace="bankapp",status=~"5.."}[5m]))
+              /
+            sum(rate(http_server_requests_seconds_count{namespace="bankapp"}[5m])) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "More than 5% of BankApp requests are failing with 5xx"
+        - alert: BankAppPodRestarting
+          expr: increase(kube_pod_container_status_restarts_total{namespace="bankapp"}[15m]) > 3
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "A BankApp container restarted more than 3 times in 15 minutes"
+        - alert: BankAppHpaAtMax
+          expr: |
+            kube_horizontalpodautoscaler_status_current_replicas{namespace="bankapp"}
+              == kube_horizontalpodautoscaler_spec_max_replicas{namespace="bankapp"}
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "BankApp has been at maximum autoscaling replicas for 10 minutes"

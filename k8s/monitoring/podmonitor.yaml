@@ -1,0 +1,15 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: bankapp
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames: ["bankapp"]
+  selector:
+    matchLabels:
+      app: bankapp
+  podMetricsEndpoints:
+    - port: metrics
+      path: /actuator/prometheus
+      interval: 15s
