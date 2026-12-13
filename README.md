@@ -6,18 +6,52 @@ A high-performance, containerized financial platform built with Spring Boot 3, J
 
 [![Java Version](https://img.shields.io/badge/Java-21-blue.svg)](https://www.oracle.com/java/technologies/javase/jdk21-archive-downloads.html)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.4.1-brightgreen.svg)](https://spring.io/projects/spring-boot)
-[![GitHub Actions](https://img.shields.io/badge/CI%2FCD-GitHub%20Actions-orange.svg)](.github/workflows/devsecops.yml)
-[![AWS OIDC](https://img.shields.io/badge/Security-OIDC-red.svg)](#phase-3-security-and-identity-configuration)
+[![GitHub Actions](https://img.shields.io/badge/CI%2FCD-GitHub%20Actions-orange.svg)](.github/workflows/devsecops-main.yml)
+[![AWS OIDC](https://img.shields.io/badge/Security-OIDC-red.svg)](#phase-2-security-and-identity-configuration)
 
 </div>
 
 ![dashboard](screenshots/1.png)
 
----
+## Table of Contents
 
-## Technical Architecture
+1. [Project Structure](#project-structure)
+2. [Architecture](#architecture)
+3. [Technology Stack](#technology-stack)
+4. [CI/CD and Security Pipeline](#cicd-and-security-pipeline)
+5. [Deployment Option A: AWS EC2 + Docker Compose](#deployment-option-a-aws-ec2--docker-compose)
+6. [Deployment Option B: Amazon EKS with Terraform, Helm and Argo CD](#deployment-option-b-amazon-eks-with-terraform-helm-and-argo-cd)
+7. [Observability](#observability)
+8. [Reliability and Security Hardening](#reliability-and-security-hardening)
+9. [Load Testing and Rollback Demo](#load-testing-and-rollback-demo)
+10. [Operational Verification](#operational-verification)
+11. [Credits](#credits)
 
-The application is deployed across a multi-tier, segmented AWS environment. The control plane leverages GitHub Actions with integrated security gates at every stage.
+## Project Structure
+
+```
+.
+├── src/                     Spring Boot 3 application (Java 21)
+├── Dockerfile               Multi-stage build, non-root runtime user
+├── docker-compose.yml       Local run: app + MySQL + Ollama
+├── .github/workflows/       CI/CD: ci.yml, build.yml, cd.yml, devsecops-main.yml
+├── terraform/               VPC, EKS, EBS CSI driver and ECR (S3 state with native locking)
+├── helm/bankapp/            Helm chart: app, MySQL, Ollama, HPA, PodDisruptionBudget
+├── k8s/
+│   ├── app/                 The same app as plain manifests (kind/minikube, or no Helm)
+│   └── monitoring/          PodMonitor, alert rules, Grafana dashboard
+├── argocd/                  App-of-apps: chart, metrics-server, Prometheus stack, monitoring
+├── loadtest/                k6 load test and a results template
+├── docs/                    EKS runbook and rollback demo
+├── scripts/                 Ollama setup script
+└── Makefile                 make up / status / loadtest / down
+```
+
+## Architecture
+
+The same application can be deployed two ways. Both are driven by the same GitHub Actions pipeline.
+
+### Option A: AWS EC2 + Docker Compose
 
 ```mermaid
 graph TD
@@ -58,38 +92,70 @@ graph TD
     AppEC2 -->|Pull Image| ECR
 ```
 
----
+### Option B: Amazon EKS with GitOps
 
-## Security Pipeline (DevSecOps Pipeline)
+```mermaid
+graph LR
+    Dev[Developer push] --> GH[GitHub Actions<br/>9 security gates]
+    GH -->|OIDC| ECR[Amazon ECR]
+    GH -->|commit image tag| Git[(Git: helm/bankapp/values.yaml)]
+    Git --> Argo[Argo CD in EKS]
+    Argo --> App[BankApp pods<br/>HPA 2-5]
+    Argo --> Mon[Prometheus + Grafana]
+    App --> DB[(MySQL StatefulSet)]
+    App --> AI[Ollama]
+    NLB[AWS Network Load Balancer] --> App
+    Mon -.scrapes :9090.-> App
+```
 
-The CI/CD pipeline enforces **9 sequential security gates** before any code reaches production:
-
-| Gate | Name | Tool | Purpose |
-| :---: | :--- | :--- | :--- |
-| 1 | Secret Scan | Gitleaks | Scans entire Git history for leaked secrets |
-| 2 | Lint | Checkstyle | Enforces Java Google-Style coding standards |
-| 3 | SAST | Semgrep | Scans Java source code for security flaws and OWASP Top 10 |
-| 4 | SCA | OWASP Dependency Check (first time run can take more than 30+ minutes) | Scans Maven dependencies for known CVEs |
-| 5 | Build | Maven | Compiles and packages the application |
-| 6 | Container Scan | Trivy | Scans the Docker image for OS and library vulnerabilities |
-| 7 | Push | Amazon ECR | Pushes the image only after Trivy passes |
-| 8 | Deploy | SSH / Docker Compose | Automated deployment to AWS EC2 |
-| 9 | DAST | OWASP ZAP | Dynamic attack surface scanning on live app |
-
----
+CI never touches the cluster. The pipeline writes the new image tag to Git, and Argo CD syncs it.
 
 ## Technology Stack
 
-- **Backend Framework**: Java 21, Spring Boot 3.4.1
-- **Security Strategy**: Spring Security, IAM OIDC, Secrets Manager
-- **Persistence Layer**: MySQL 8.0 (Docker Container)
-- **AI Integration**: Ollama (TinyLlama)
-- **DevOps Tooling**: Docker, Docker Compose, GitHub Actions, AWS CLI, jq
-- **Infrastructure**: Amazon EC2, Amazon ECR, Amazon VPC
+| Area | Tools |
+| :--- | :--- |
+| Application | Java 21, Spring Boot 3.4.1, Spring Security, Thymeleaf, MySQL 8.0, Ollama (TinyLlama) |
+| Containers | Docker (multi-stage build, non-root user), Docker Compose |
+| CI/CD and security | GitHub Actions, GitHub OIDC, Gitleaks, Checkstyle, Semgrep, OWASP Dependency-Check, Trivy, OWASP ZAP |
+| AWS | EC2, ECR, VPC, IAM OIDC, Secrets Manager, EKS, EBS CSI driver, Network Load Balancer |
+| Infrastructure as code | Terraform (modules for VPC and EKS, S3 backend with native state locking) |
+| Kubernetes | Helm, Kustomize, HPA, PodDisruptionBudget, readiness/liveness/startup probes |
+| GitOps | Argo CD (app-of-apps, automated sync, self-heal) |
+| Observability | Prometheus, Grafana, Alertmanager (kube-prometheus-stack), Spring Boot Actuator and Micrometer |
+| Testing | k6 load test |
 
 ---
 
-## Implementation Phases
+## CI/CD and Security Pipeline
+
+The DevSecOps lifecycle is orchestrated through the [DevSecOps Main Pipeline](.github/workflows/devsecops-main.yml), which securely sequences three modular workflows: [CI](.github/workflows/ci.yml), [Build](.github/workflows/build.yml), and [CD](.github/workflows/cd.yml). Together they enforce **9 sequential security gates** before any code reaches production. Every `git push` to the `main` or `devsecops` branch triggers the full pipeline automatically.
+
+| Gate | Job | Tool | Action |
+| :---: | :--- | :--- | :--- |
+| 1 | `gitleaks` | Gitleaks | **Strict**: Fails if any secrets are found in history. |
+| 2 | `lint` | Checkstyle | **Audit**: Reports style violations but doesn't block (Google Style). |
+| 3 | `sast` | Semgrep | **Strict**: Scans code for vulnerabilities. Fails on findings. |
+| 4 | `sca` | OWASP Dependency Check | **Strict**: Fails if any dependency has CVSS > 7.0. |
+| 5 | `build` | Maven | Standard build and test stage. |
+| 6 | `image_scan` | Trivy | **Strict**: Scans Docker image layers. Fails on any High/Critical CVE. |
+| 7 | `push_to_ecr` | Amazon ECR | Pushes the verified image to AWS ECR using OIDC. |
+| 8 | `deploy` | SSH / Docker Compose | Fetches secrets from AWS Secrets Manager and recreates the container. |
+| 9 | `dast` | OWASP ZAP | **Audit Mode**: Comprehensive scan that reports findings as artifacts, but does not block the pipeline. |
+| + | `gitops-bump` | GitHub Actions | Runs after the build gates pass. Writes the new image tag to `helm/bankapp/values.yaml` (and `k8s/app`) so Argo CD deploys it to EKS. |
+
+All scan reports (OWASP, Trivy, ZAP) are uploaded as downloadable **Artifacts** in each GitHub Actions run, YOu can look into the **Artifacts**.
+
+- CI/CD
+
+   ![github-actions](screenshots/16.png)
+
+- Artifacts
+
+   ![artifacts](screenshots/26.png)
+   
+---
+
+## Deployment Option A: AWS EC2 + Docker Compose
 
 ### Phase 1: AWS Infrastructure Initialization
 
@@ -259,32 +325,61 @@ Configure the following Action Secrets within your GitHub repository settings:
 
 ---
 
-## Continuous Integration and Deployment
+## Deployment Option B: Amazon EKS with Terraform, Helm and Argo CD
 
-The DevSecOps lifecycle is orchestrated through the [DevSecOps Main Pipeline](.github/workflows/devsecops-main.yml), which securely sequences three modular workflows: [CI](.github/workflows/ci.yml), [Build](.github/workflows/build.yml), and [CD](.github/workflows/cd.yml). Together they enforce **9 sequential security gates** before any code reaches production. Every `git push` to the `main` or `devsecops` branch triggers the full pipeline automatically.
+The repository includes everything needed to run the application on Kubernetes. See
+[docs/EKS-GITOPS.md](docs/EKS-GITOPS.md) for the full runbook.
 
-| Gate | Job | Tool | Action |
-| :---: | :--- | :--- | :--- |
-| 1 | `gitleaks` | Gitleaks | **Strict**: Fails if any secrets are found in history. |
-| 2 | `lint` | Checkstyle | **Audit**: Reports style violations but doesn't block (Google Style). |
-| 3 | `sast` | Semgrep | **Strict**: Scans code for vulnerabilities. Fails on findings. |
-| 4 | `sca` | OWASP Dependency Check | **Strict**: Fails if any dependency has CVSS > 7.0. |
-| 5 | `build` | Maven | Standard build and test stage. |
-| 6 | `image_scan` | Trivy | **Strict**: Scans Docker image layers. Fails on any High/Critical CVE. |
-| 7 | `push_to_ecr` | Amazon ECR | Pushes the verified image to AWS ECR using OIDC. |
-| 8 | `deploy` | SSH / Docker Compose | Fetches secrets from AWS Secrets Manager and recreates the container. |
-| 9 | `dast` | OWASP ZAP | **Audit Mode**: Comprehensive scan that reports findings as artifacts, but does not block the pipeline. |
+| Step | What | Where |
+| :---: | :--- | :--- |
+| 1 | Create the Terraform state bucket (S3-native locking, no DynamoDB) | `terraform/bootstrap/` |
+| 2 | Create the VPC, EKS cluster with a managed node group, EBS CSI driver and ECR repository | `terraform/` |
+| 3 | Install Argo CD and apply the app-of-apps | `argocd/app-of-apps.yaml` |
+| 4 | Argo CD deploys the Helm chart, metrics-server and the monitoring stack | `helm/bankapp/`, `argocd/apps/` |
+| 5 | Every push that passes the security gates updates the image tag in Git, and Argo CD syncs it | `gitops-bump` job |
 
-All scan reports (OWASP, Trivy, ZAP) are uploaded as downloadable **Artifacts** in each GitHub Actions run, YOu can look into the **Artifacts**.
+```bash
+export MYSQL_ROOT_PASSWORD='<strong>' MYSQL_PASSWORD='<strong>'
+make up        # bucket -> cluster -> Argo CD -> secret -> GitOps
+make status
+make down      # always tear down when finished (EKS, NAT and the load balancer cost money)
+```
 
-- CI/CD
+Required GitHub secrets: `AWS_ROLE_ARN`, `AWS_REGION`, `AWS_ACCOUNT_ID`, `ECR_REPOSITORY`.
+For running without Helm (for example on kind or minikube), use the plain manifests in `k8s/app/`.
 
-   ![github-actions](screenshots/16.png)
+---
 
-- Artifacts
+## Observability
 
-   ![artifacts](screenshots/26.png)
-   
+- The app exposes Spring Boot Actuator health and Prometheus metrics on an **internal management port (9090)**.
+  That port is not exposed by the public load balancer.
+- A Prometheus `PodMonitor` scrapes `/actuator/prometheus` every 15 seconds.
+- The Grafana dashboard **BankApp Overview** shows request rate, 5xx rate, JVM heap per pod, and ready replicas against the HPA maximum.
+- Alert rules: `BankAppDown`, `BankAppHigh5xxRate`, `BankAppPodRestarting`, `BankAppHpaAtMax`.
+  Alertmanager has no receiver configured by default; the runbook shows how to add Slack.
+
+## Reliability and Security Hardening
+
+| Area | What is configured |
+| :--- | :--- |
+| Autoscaling | HPA on CPU (target 70%), 2 to 5 replicas, 5-minute scale-down stabilization |
+| Health | Startup, liveness and readiness probes; readiness also checks database health |
+| Rollouts | Rolling update with `maxUnavailable: 0` and a 300 s progress deadline, so a bad image never replaces working pods |
+| Availability | PodDisruptionBudget (`minAvailable: 1`) and zone topology spread |
+| Container security | Non-root user, read-only root filesystem, all Linux capabilities dropped, seccomp `RuntimeDefault` |
+| Secrets | No secrets in Git: the pipeline uses OIDC to AWS, and the cluster secret is created at deploy time |
+| Drift | Argo CD `selfHeal` reverts manual changes to match Git |
+| Registry | ECR with immutable tags, scan on push and a lifecycle policy |
+
+## Load Testing and Rollback Demo
+
+- **Load test:** [`loadtest/`](loadtest/README.md) contains a k6 script that registers users, logs in and makes
+  deposits (BCrypt makes it CPU-heavy), so the HPA has real work to react to. Record your own numbers in
+  `loadtest/results-template.md`.
+- **Rollback demo:** [`docs/ROLLBACK-DEMO.md`](docs/ROLLBACK-DEMO.md) breaks a release on purpose, shows the previous
+  pods keep serving traffic, and recovers with `git revert`.
+
 ---
 
 ## Operational Verification
@@ -316,6 +411,12 @@ All scan reports (OWASP, Trivy, ZAP) are uploaded as downloadable **Artifacts** 
   ![ollama-success](screenshots/18.png)
 
 ---
+
+## Credits
+
+This project is based on the open-source **AI-BankApp-DevOps** by **TrainWithShubham** (MIT licensed).
+The additions in this fork are the Terraform stack, the Helm chart, the Argo CD GitOps setup, the Prometheus and
+Grafana monitoring, the k6 load test, the rollback demo and the `gitops-bump` pipeline job.
 
 <div align="center">
 
